@@ -1,39 +1,46 @@
 # Service configuration
 service_account_file: "./config/service-account.json"
 spreadsheet_id: "SPREADSHEET_ID"
-worksheet_name: "Transactions"
+transactions_worksheet_name: "Transactions"
+cost_centres_worksheet_name: "CostCentres"
+accounts_worksheet_name: "Accounts"
+prompt_config_worksheet_name: "PromptConfig"
+drive_root_folder_id: "GOOGLE_DRIVE_FOLDER_ID"
+unassigned_cost_centre: "Unassigned"
+default_currency: "AUD"
 
 # API keys
 anthropic_api_key: "sk-ant..."  # Obtained from the Anthropic console.
 
 # Gmail configuration
 gmail_email: "receipts@example.com"
-gmail_app_password: "abcd efgh ijkl mnop"  # Will be loaded from environment variable
+gmail_app_password: "abcd efgh ijkl mnop"
 gmail_imap_server: "imap.gmail.com"
 gmail_smtp_server: "smtp.gmail.com"
 gmail_smtp_port: 587
 forwarding_email: "user@example.com"
 
 # Connection settings
-idle_timeout: 1740  # 29 minutes (most servers have a 30-minute limit)
+idle_timeout: 1740
 max_reconnect_attempts: 5
 reconnect_delay: 10
 
 # Anthropic API settings
-# Use an alias, not a dated snapshot, to reduce breakage when snapshots retire.
 anthropic_model: "claude-sonnet-4-5"
-# Optional explicit fallback models if the primary model is unavailable.
 anthropic_model_fallbacks:
   - "claude-sonnet-4-0"
-# Optional: if all configured models are unavailable, auto-discover latest model in this family.
-# Valid values: sonnet, haiku, opus
 anthropic_model_family: "sonnet"
-# API version header used for fallback model discovery endpoint.
 anthropic_api_version: "2023-06-01"
 max_tokens: 38400
 temperature: 0
-system_prompt: "You are an expert accountant specialized in processing rental property invoices and statements. Extract line items accurately, following the format instructions exactly."
+base_prompt: |
+  Analyze this bookkeeping email and its documents.
+  Return line items as JSON only.
+system_prompt: |
+  You are an expert bookkeeper. Extract transaction line items from email text and attachments.
+  Use known cost centres and accounts whenever possible.
+  If no account fits, invent a concise new account name.
+  If no cost centre fits, use "Unassigned".
 additional_prompt: |
-  If there is an item named "Net amount transferred to bank account" or similar,
-  please ignore this item. This is a net amount so it doesn't make sense to add
-  when you've already added the transactions that generated it.
+  The email body may include forwarded context that explicitly specifies cost centre or account.
+  Prioritize these explicit instructions when provided.

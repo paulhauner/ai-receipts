@@ -1,33 +1,40 @@
-import os
+import csv
+import datetime
 import email
+import json
+import logging
+import os
 import re
-import imaplib2
-from email.header import decode_header
-import anthropic
-from google.oauth2 import service_account
-import gspread
-import tempfile
 import smtplib
+import tempfile
+import threading
+import time
+from email.header import decode_header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.application import MIMEApplication
-import logging
-import datetime
-import json
-import PyPDF2
-import docx
-import csv
-import time
-import threading
-import yaml
-import requests
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
+
+import anthropic
+import docx
+import gspread
+import imaplib2
+import PyPDF2
+import requests
+import yaml
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+from googleapiclient.http import MediaFileUpload
 
 # Set up logging
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+DEFAULT_BASE_PROMPT = """Analyze this bookkeeping email and its documents.
+Return line items as JSON only."""
 
 
 def load_config():
@@ -45,17 +52,67 @@ def load_config():
 
 class InvoiceProcessor:
     def __init__(self):
-        # Load configuration
         self.config = load_config()
 
-        # Set up Google Sheets access via service account
+        self.transactions_worksheet_name = self.config.get(
+            "transactions_worksheet_name", self.config.get("worksheet_name", "Transactions")
+        )
+        self.cost_centres_worksheet_name = self.config.get(
+            "cost_centres_worksheet_name", "CostCentres"
+        )
+        self.accounts_worksheet_name = self.config.get(
+            "accounts_worksheet_name", "Accounts"
+        )
+        self.prompt_config_worksheet_name = self.config.get(
+            "prompt_config_worksheet_name", "PromptConfig"
+        )
+        self.unassigned_cost_centre = self.config.get(
+            "unassigned_cost_centre", "Unassigned"
+        )
+        self.default_currency = self.config.get("default_currency", "AUD")
+
+        self.drive_root_folder_id = self.config.get("drive_root_folder_id")
+        if not self.drive_root_folder_id:
+            raise ValueError("Missing required config key: drive_root_folder_id")
+
+        # Set up Google Sheets + Drive access via service account
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
         self.credentials = service_account.Credentials.from_service_account_file(
             self.config["service_account_file"],
-            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+            scopes=scopes,
         )
+
         self.gc = gspread.authorize(self.credentials)
         self.spreadsheet = self.gc.open_by_key(self.config["spreadsheet_id"])
-        self.worksheet = self.spreadsheet.worksheet(self.config["worksheet_name"])
+        self.transactions_worksheet = self.spreadsheet.worksheet(
+            self.transactions_worksheet_name
+        )
+        self.cost_centres_worksheet = self.spreadsheet.worksheet(
+            self.cost_centres_worksheet_name
+        )
+        self.accounts_worksheet = self.spreadsheet.worksheet(
+            self.accounts_worksheet_name
+        )
+        self.prompt_config_worksheet = None
+        try:
+            self.prompt_config_worksheet = self.spreadsheet.worksheet(
+                self.prompt_config_worksheet_name
+            )
+        except gspread.WorksheetNotFound:
+            logger.warning(
+                "Prompt config worksheet '%s' not found; falling back to config prompts.",
+                self.prompt_config_worksheet_name,
+            )
+
+        self.drive_service = build(
+            "drive", "v3", credentials=self.credentials, cache_discovery=False
+        )
+        self.sheets_service = build(
+            "sheets", "v4", credentials=self.credentials, cache_discovery=False
+        )
 
         # Set up Anthropic client
         self.anthropic_client = anthropic.Anthropic(
@@ -65,6 +122,9 @@ class InvoiceProcessor:
         # IMAP connection
         self.mail = None
         self.idle_event = threading.Event()
+
+        self.validate_drive_root_folder_access()
+        self.ensure_all_worksheet_formatting()
 
     def connect_to_gmail(self):
         """Connect to Gmail via IMAP."""
@@ -76,36 +136,191 @@ class InvoiceProcessor:
             logger.error(f"Error connecting to Gmail: {e}")
             return None
 
+    def validate_drive_root_folder_access(self):
+        """Ensure the configured Drive root folder exists and is accessible."""
+        placeholder = "GOOGLE_DRIVE_FOLDER_ID"
+        if self.drive_root_folder_id == placeholder:
+            raise ValueError(
+                "drive_root_folder_id is still set to the placeholder value "
+                "'GOOGLE_DRIVE_FOLDER_ID'. Replace it with a real Google Drive "
+                "folder ID from the folder URL."
+            )
+
+        try:
+            self.drive_service.files().get(
+                fileId=self.drive_root_folder_id,
+                fields="id, name, mimeType",
+            ).execute()
+        except HttpError as e:
+            status_code = getattr(e.resp, "status", None)
+            if status_code == 404:
+                raise ValueError(
+                    "drive_root_folder_id is invalid or the folder is not shared "
+                    "with the service account. Share the folder with the service "
+                    "account as Editor, then retry."
+                ) from e
+            raise
+
+    def apply_worksheet_formatting(self, worksheet):
+        """Apply plain text formatting to data rows and bold/underline to header row."""
+        requests = [
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": worksheet.id,
+                        "startRowIndex": 0,
+                        "endRowIndex": worksheet.row_count,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": worksheet.col_count,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "textFormat": {
+                                "bold": False,
+                                "italic": False,
+                                "underline": False,
+                                "strikethrough": False,
+                            }
+                        }
+                    },
+                    "fields": "userEnteredFormat.textFormat",
+                }
+            },
+            {
+                "repeatCell": {
+                    "range": {
+                        "sheetId": worksheet.id,
+                        "startRowIndex": 0,
+                        "endRowIndex": 1,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": worksheet.col_count,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "textFormat": {
+                                "bold": True,
+                                "italic": False,
+                                "underline": True,
+                                "strikethrough": False,
+                            }
+                        }
+                    },
+                    "fields": "userEnteredFormat.textFormat",
+                }
+            },
+        ]
+
+        self.sheets_service.spreadsheets().batchUpdate(
+            spreadsheetId=self.config["spreadsheet_id"],
+            body={"requests": requests},
+        ).execute()
+
+    def ensure_all_worksheet_formatting(self):
+        """Normalize formatting across managed worksheets."""
+        worksheets = [
+            self.transactions_worksheet,
+            self.cost_centres_worksheet,
+            self.accounts_worksheet,
+        ]
+        if self.prompt_config_worksheet:
+            worksheets.append(self.prompt_config_worksheet)
+
+        for worksheet in worksheets:
+            try:
+                self.apply_worksheet_formatting(worksheet)
+            except Exception as e:
+                logger.warning(
+                    "Could not apply formatting to worksheet '%s': %s",
+                    worksheet.title,
+                    e,
+                )
+
     def process_new_message(self, message_id):
         """Process a single new email message."""
         logger.info(f"Processing email ID: {message_id}")
 
+        email_content = None
+        llm_error = None
+        drive_folder_link = None
+        added_rows = []
+        added_accounts = []
+        errors = []
+
         try:
-            # Get email content
             email_content = self.get_email_content(self.mail, message_id)
             if not email_content:
                 return
 
-            # Analyze with Anthropic
-            line_items, llm_error = self.analyze_with_anthropic(email_content)
+            # Do all parsing/classification before external writes.
+            cost_centres = self.load_reference_items(
+                self.cost_centres_worksheet,
+                name_keys=["cost_centre_name", "cost centre", "name"],
+            )
+            accounts = self.load_reference_items(
+                self.accounts_worksheet,
+                name_keys=["account_name", "account", "name"],
+            )
+            prompt_settings = self.load_prompt_settings()
 
-            # Add to spreadsheet
-            added_rows, errors = self.add_to_spreadsheet(line_items)
+            line_items, llm_error = self.analyze_with_anthropic(
+                email_content, cost_centres, accounts, prompt_settings
+            )
+            if llm_error and not line_items:
+                raise RuntimeError(llm_error)
 
-            # Send summary email
-            self.send_summary_email(email_content, added_rows, errors, llm_error)
+            normalized_items, normalize_errors, new_accounts = self.normalize_line_items(
+                line_items, cost_centres, accounts
+            )
+            errors.extend(normalize_errors)
 
+            # External writes start here.
+            drive_result = self.persist_email_to_drive(email_content)
+            drive_folder_link = drive_result["folder_link"]
+
+            added_accounts, account_errors = self.add_new_accounts(new_accounts, accounts)
+            errors.extend(account_errors)
+
+            added_rows, sheet_errors = self.add_transactions_to_spreadsheet(
+                normalized_items,
+                drive_folder_link,
+                drive_result["source_links"],
+            )
+            errors.extend(sheet_errors)
+
+            self.send_summary_email(
+                email_data=email_content,
+                added_rows=added_rows,
+                errors=errors,
+                llm_error=llm_error,
+                drive_folder_link=drive_folder_link,
+                added_accounts=added_accounts,
+            )
             logger.info(f"Completed processing email ID: {email_content['id']}")
+
         except Exception as e:
-            logger.error(f"Error processing message {message_id}: {e}")
+            failure_msg = f"Fatal processing error: {e}"
+            logger.error(failure_msg)
+            errors.append(failure_msg)
+
+            if email_content:
+                self.send_summary_email(
+                    email_data=email_content,
+                    added_rows=added_rows,
+                    errors=errors,
+                    llm_error=llm_error,
+                    drive_folder_link=drive_folder_link,
+                    added_accounts=added_accounts,
+                )
+
         finally:
-            # Clean up temporary attachment files
-            if 'email_content' in locals() and email_content:
+            if email_content:
                 for attachment in email_content.get("attachments", []):
                     try:
                         os.unlink(attachment["path"])
                     except Exception as e:
-                        logger.error(f"Error deleting temporary file {attachment['path']}: {e}")
+                        logger.error(
+                            f"Error deleting temporary file {attachment['path']}: {e}"
+                        )
 
     def get_unread_emails(self):
         """Retrieve unread emails from Gmail."""
@@ -144,99 +359,157 @@ class InvoiceProcessor:
                 header_parts.append(content)
         return "".join(header_parts)
 
-    def find_pdf_urls(self, text):
-        """Find PDF URLs in email text, including HTML links."""
+    def _slugify(self, text, max_len=80):
+        text = (text or "").strip().lower()
+        text = re.sub(r"[^a-z0-9]+", "-", text)
+        text = text.strip("-")
+        if not text:
+            text = "no-subject"
+        return text[:max_len]
+
+    def _safe_filename(self, filename):
+        filename = filename or "unnamed"
+        filename = filename.replace("/", "_").replace("\\", "_")
+        filename = re.sub(r"[\x00-\x1f\x7f]", "", filename)
+        return filename
+
+    def _is_supported_download_url(self, url):
+        parsed = urlparse(url)
+        return parsed.scheme in {"http", "https"}
+
+    def _normalize_value(self, value):
+        return re.sub(r"\s+", " ", str(value or "").strip().lower())
+
+    def _parse_synonyms(self, value):
+        return [
+            part.strip()
+            for part in str(value or "").split(",")
+            if part and part.strip()
+        ]
+
+    def _get_record_value(self, record, keys):
+        lowered = {str(k).strip().lower(): v for k, v in record.items()}
+        for key in keys:
+            if key.lower() in lowered:
+                return lowered[key.lower()]
+        return ""
+
+    def find_document_urls(self, text):
+        """Find likely document URLs in email text, including HTML links."""
         urls = []
-        
-        # First, extract URLs from HTML href attributes
-        href_pattern = r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>([^<]*(?:\.pdf|invoice|statement|receipt|document)[^<]*)</a>'
+
+        href_pattern = (
+            r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>'
+            r'([^<]*(?:\.pdf|invoice|statement|receipt|document)[^<]*)</a>'
+        )
         html_matches = re.findall(href_pattern, text, re.IGNORECASE)
         for url, link_text in html_matches:
             logger.info(f"Found HTML link: '{link_text}' -> {url}")
             urls.append(url)
-        
-        # Also try to extract just href URLs without requiring specific link text
+
         simple_href_pattern = r'href=["\']([^"\']+)["\']'
         href_urls = re.findall(simple_href_pattern, text, re.IGNORECASE)
         for url in href_urls:
-            # Only include if it looks like it could be a document
-            if any(keyword in url.lower() for keyword in ['document', 'statement', 'invoice', 'receipt', 'download', 'file', 'attachment']):
-                logger.info(f"Found potential document URL in href: {url}")
+            if any(
+                keyword in url.lower()
+                for keyword in [
+                    "document",
+                    "statement",
+                    "invoice",
+                    "receipt",
+                    "download",
+                    "file",
+                    "attachment",
+                    "pdf",
+                ]
+            ):
                 urls.append(url)
-        
-        # Pattern to match URLs that end with .pdf or contain pdf in the path
-        pdf_url_patterns = [
-            r'https?://[^\s<>"]+\.pdf(?:\?[^\s<>"]*)?',  # URLs ending with .pdf
-            r'https?://[^\s<>"]*[/\?&]pdf[/\?&][^\s<>"]*',  # URLs with pdf in path
-            r'https?://[^\s<>"]*(?:document|statement|invoice|receipt|download|file|attachment)[^\s<>"]*',  # Document-related URLs
+
+        direct_url_patterns = [
+            r'https?://[^\s<>"\']+\.pdf(?:\?[^\s<>"\']*)?',
+            r'https?://[^\s<>"\']*(?:document|statement|invoice|receipt|download|file|attachment)[^\s<>"\']*',
         ]
-        
-        for pattern in pdf_url_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            urls.extend(matches)
-        
-        # Remove duplicates while preserving order
+
+        for pattern in direct_url_patterns:
+            urls.extend(re.findall(pattern, text, re.IGNORECASE))
+
         unique_urls = []
         for url in urls:
+            if not self._is_supported_download_url(url):
+                logger.info(f"Skipping unsupported document URL: {url}")
+                continue
             if url not in unique_urls:
                 unique_urls.append(url)
-        
-        logger.info(f"All detected URLs: {unique_urls}")
+
+        logger.info(f"All detected document URLs: {unique_urls}")
         return unique_urls
 
-    def download_pdf_from_url(self, url):
-        """Download PDF from URL and save to temporary file."""
+    def download_document_from_url(self, url):
+        """Download a document from URL and save to temporary file."""
         try:
-            logger.info(f"Downloading PDF from URL: {url}")
-            
-            # Set up headers to mimic a browser request
+            if not self._is_supported_download_url(url):
+                logger.info(f"Skipping non-downloadable URL: {url}")
+                return None
+
+            logger.info(f"Downloading document from URL: {url}")
             headers = {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/91.0.4472.124 Safari/537.36"
+                )
             }
-            
-            # Download the file with timeout
+
             response = requests.get(url, headers=headers, timeout=30, stream=True)
             response.raise_for_status()
-            
-            # Check if the response might be a PDF (be more lenient)
-            content_type = response.headers.get('content-type', '').lower()
-            content_length = response.headers.get('content-length', '0')
-            logger.info(f"Downloaded content: type={content_type}, length={content_length} bytes")
-            
-            # Be more lenient - many document servers don't set correct content-type
-            if 'html' in content_type and int(content_length or 0) < 10000:
-                logger.warning(f"URL {url} returned HTML content, likely not a direct document link")
+
+            content_type = response.headers.get("content-type", "").lower()
+            content_length = response.headers.get("content-length", "0")
+            logger.info(
+                f"Downloaded content: type={content_type}, length={content_length} bytes"
+            )
+
+            if "html" in content_type and int(content_length or 0) < 10000:
+                logger.warning(
+                    f"URL {url} returned small HTML content, likely not a direct document link"
+                )
                 return None
-            
-            # Create temporary file with .pdf extension
-            temp_file = tempfile.NamedTemporaryFile(delete=False, suffix='.pdf')
-            
-            # Download in chunks to handle large files
+
+            guessed_ext = ".pdf"
+            if "csv" in content_type:
+                guessed_ext = ".csv"
+            elif "text/plain" in content_type:
+                guessed_ext = ".txt"
+            elif "word" in content_type:
+                guessed_ext = ".docx"
+
+            parsed_url = urlparse(url)
+            filename = os.path.basename(parsed_url.path)
+            if not filename:
+                filename = f"downloaded_document_{int(time.time())}{guessed_ext}"
+
+            if "." not in filename:
+                filename += guessed_ext
+
+            temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1])
             for chunk in response.iter_content(chunk_size=8192):
                 if chunk:
                     temp_file.write(chunk)
-            
             temp_file.close()
-            
-            # Generate a filename from the URL
-            parsed_url = urlparse(url)
-            filename = os.path.basename(parsed_url.path)
-            if not filename or not filename.endswith('.pdf'):
-                filename = f"downloaded_pdf_{int(time.time())}.pdf"
-            
-            logger.info(f"Successfully downloaded PDF: {filename}")
+
             return {
-                'filename': filename,
-                'path': temp_file.name,
-                'mime_type': 'application/pdf',
-                'source_url': url
+                "filename": self._safe_filename(filename),
+                "path": temp_file.name,
+                "mime_type": content_type or "application/octet-stream",
+                "source_url": url,
+                "source_type": "download",
             }
-            
+
         except requests.exceptions.RequestException as e:
-            logger.error(f"Error downloading PDF from {url}: {e}")
+            logger.error(f"Error downloading document from {url}: {e}")
             return None
         except Exception as e:
-            logger.error(f"Unexpected error downloading PDF from {url}: {e}")
+            logger.error(f"Unexpected error downloading document from {url}: {e}")
             return None
 
     def extract_text_from_attachment(self, file_path, mime_type):
@@ -244,9 +517,7 @@ class InvoiceProcessor:
         try:
             text = ""
 
-            # Process based on mime type
-            if mime_type == "application/pdf":
-                # Extract text from PDF
+            if mime_type == "application/pdf" or file_path.lower().endswith(".pdf"):
                 with open(file_path, "rb") as pdf_file:
                     pdf_reader = PyPDF2.PdfReader(pdf_file)
                     for page_num in range(len(pdf_reader.pages)):
@@ -256,30 +527,26 @@ class InvoiceProcessor:
             elif (
                 mime_type
                 == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                or file_path.lower().endswith(".docx")
             ):
-                # Extract text from DOCX
                 doc = docx.Document(file_path)
                 for para in doc.paragraphs:
                     text += para.text + "\n"
 
-            elif mime_type == "text/plain":
-                # Extract text from plain text file
+            elif mime_type == "text/plain" or file_path.lower().endswith(".txt"):
                 with open(file_path, "r", errors="replace") as txt_file:
                     text = txt_file.read()
 
-            elif mime_type == "text/csv":
-                # Extract text from CSV
+            elif mime_type == "text/csv" or file_path.lower().endswith(".csv"):
                 with open(file_path, "r", errors="replace") as csv_file:
                     csv_reader = csv.reader(csv_file)
                     for row in csv_reader:
                         text += ", ".join(row) + "\n"
 
             elif mime_type.startswith("image/"):
-                # For images, we can't extract text directly
                 text = "[This is an image attachment]"
 
             else:
-                # For other file types
                 text = f"[Attachment of type {mime_type}]"
 
             return text
@@ -288,110 +555,95 @@ class InvoiceProcessor:
             return f"[Error extracting text: {str(e)}]"
 
     def get_email_content(self, mail, message_id):
-        """Get the content of an email, including attachments."""
+        """Get the content of an email, including attachments and raw bytes."""
         try:
             status, message_data = mail.fetch(message_id, "(RFC822)")
-
             if status != "OK":
                 logger.error(f"Error fetching email with ID {message_id}")
                 return None
 
-            raw_email = message_data[0][1]
-            email_message = email.message_from_bytes(raw_email)
+            raw_email_bytes = message_data[0][1]
+            email_message = email.message_from_bytes(raw_email_bytes)
 
-            # Get email headers
-            subject = self.decode_email_header(email_message["Subject"] or "No Subject")
-            sender = self.decode_email_header(email_message["From"] or "Unknown Sender")
-            date = self.decode_email_header(email_message["Date"] or "")
+            subject = self.decode_email_header(email_message.get("Subject") or "No Subject")
+            sender = self.decode_email_header(email_message.get("From") or "Unknown Sender")
+            date_header = self.decode_email_header(email_message.get("Date") or "")
+            internet_message_id = self.decode_email_header(
+                email_message.get("Message-ID") or ""
+            )
 
-            # Process email body and attachments
             body_content = ""
             attachments = []
-            downloaded_pdfs = []
 
             if email_message.is_multipart():
                 for part in email_message.walk():
                     content_type = part.get_content_type()
-                    content_disposition = str(part.get("Content-Disposition"))
+                    content_disposition = str(part.get("Content-Disposition") or "")
 
                     if (
                         content_type in ["text/plain", "text/html"]
-                        and "attachment" not in content_disposition
+                        and "attachment" not in content_disposition.lower()
                     ):
-                        # Get the email body (both plain text and HTML)
                         try:
                             body = part.get_payload(decode=True)
+                            if body is None:
+                                continue
                             charset = part.get_content_charset() or "utf-8"
                             decoded_body = body.decode(charset, errors="replace")
                             body_content += decoded_body + "\n\n"
-                            logger.debug(f"Added {content_type} content, length: {len(decoded_body)}")
                         except Exception as e:
                             logger.error(f"Error decoding email body: {e}")
 
-                    elif "attachment" in content_disposition or part.get_filename():
-                        # This is an attachment
+                    elif "attachment" in content_disposition.lower() or part.get_filename():
                         filename = part.get_filename()
-                        if filename:
-                            # Decode filename if needed
-                            filename = self.decode_email_header(filename)
+                        if not filename:
+                            continue
 
-                            # Get attachment content
-                            attachment_data = part.get_payload(decode=True)
+                        filename = self.decode_email_header(filename)
+                        attachment_data = part.get_payload(decode=True)
+                        if attachment_data is None:
+                            continue
 
-                            # Save attachment to a temporary file
-                            with tempfile.NamedTemporaryFile(
-                                delete=False, suffix=os.path.splitext(filename)[1]
-                            ) as temp:
-                                temp.write(attachment_data)
-                                attachments.append(
-                                    {
-                                        "filename": filename,
-                                        "path": temp.name,
-                                        "mime_type": part.get_content_type(),
-                                    }
-                                )
+                        with tempfile.NamedTemporaryFile(
+                            delete=False, suffix=os.path.splitext(filename)[1]
+                        ) as temp:
+                            temp.write(attachment_data)
+                            attachments.append(
+                                {
+                                    "filename": self._safe_filename(filename),
+                                    "path": temp.name,
+                                    "mime_type": part.get_content_type(),
+                                    "source_type": "attachment",
+                                }
+                            )
             else:
-                # Not multipart - plain text email
                 try:
                     body = email_message.get_payload(decode=True)
-                    charset = email_message.get_content_charset() or "utf-8"
-                    body_content = body.decode(charset, errors="replace")
+                    if body:
+                        charset = email_message.get_content_charset() or "utf-8"
+                        body_content = body.decode(charset, errors="replace")
                 except Exception as e:
                     logger.error(f"Error decoding email body: {e}")
 
-            # Look for PDF URLs in the email body and download them as attachments
             if body_content:
-                logger.info(f"Scanning email body for PDF URLs. Body length: {len(body_content)} chars")
-                logger.debug(f"Email body content preview: {body_content[:500]}...")
-                pdf_urls = self.find_pdf_urls(body_content)
-                if pdf_urls:
-                    logger.info(f"Found {len(pdf_urls)} PDF URLs in email body: {pdf_urls}")
-                    for url in pdf_urls:
-                        downloaded_pdf = self.download_pdf_from_url(url)
-                        if downloaded_pdf:
-                            downloaded_pdfs.append(downloaded_pdf)
-                            attachments.append(downloaded_pdf)
-                            logger.info(f"Added downloaded PDF as attachment: {downloaded_pdf['filename']}")
-                        else:
-                            logger.warning(f"Failed to download PDF from URL: {url}")
-                else:
-                    logger.info("No PDF URLs found in email body")
-            else:
-                logger.warning("Email body is empty, cannot search for PDF URLs")
+                document_urls = self.find_document_urls(body_content)
+                for url in document_urls:
+                    downloaded_document = self.download_document_from_url(url)
+                    if downloaded_document:
+                        attachments.append(downloaded_document)
 
-            # Mark the message as read
+            # Mark message as read
             mail.store(message_id, "+FLAGS", "\\Seen")
 
             email_data = {
-                "id": (
-                    message_id.decode() if isinstance(message_id, bytes) else message_id
-                ),
+                "id": message_id.decode() if isinstance(message_id, bytes) else message_id,
                 "subject": subject,
                 "sender": sender,
-                "date": date,
+                "date": date_header,
                 "body": body_content,
                 "attachments": attachments,
-                "downloaded_pdfs": downloaded_pdfs,
+                "raw_email_bytes": raw_email_bytes,
+                "internet_message_id": internet_message_id,
             }
 
             if "References" in email_message:
@@ -401,6 +653,115 @@ class InvoiceProcessor:
         except Exception as e:
             logger.error(f"Error processing email {message_id}: {e}")
             return None
+
+    def load_reference_items(self, worksheet, name_keys):
+        """Load canonical values with synonyms and notes from a worksheet."""
+        items = []
+        records = worksheet.get_all_records()
+        for record in records:
+            name = str(self._get_record_value(record, name_keys)).strip()
+            if not name:
+                continue
+
+            synonyms_raw = self._get_record_value(record, ["synonyms", "aliases"])
+            notes = str(self._get_record_value(record, ["notes", "note"]))
+            items.append(
+                {
+                    "name": name,
+                    "synonyms": self._parse_synonyms(synonyms_raw),
+                    "notes": notes.strip(),
+                }
+            )
+        return items
+
+    def load_prompt_settings(self):
+        """Load prompt overrides from the optional PromptConfig worksheet."""
+        prompt_settings = {
+            "system_prompt": self.config.get("system_prompt", ""),
+            "base_prompt": self.config.get("base_prompt", DEFAULT_BASE_PROMPT),
+            "additional_prompt": self.config.get("additional_prompt", ""),
+        }
+
+        if not self.prompt_config_worksheet:
+            try:
+                self.prompt_config_worksheet = self.spreadsheet.worksheet(
+                    self.prompt_config_worksheet_name
+                )
+                self.apply_worksheet_formatting(self.prompt_config_worksheet)
+            except gspread.WorksheetNotFound:
+                return prompt_settings
+
+        try:
+            rows = self.prompt_config_worksheet.get_all_values()
+        except Exception as e:
+            logger.warning(
+                "Failed to read prompt config worksheet '%s': %s. Using config prompts.",
+                self.prompt_config_worksheet_name,
+                e,
+            )
+            return prompt_settings
+
+        for row in rows:
+            if not row:
+                continue
+            key = str(row[0]).strip()
+            if not key:
+                continue
+
+            lowered_key = key.lower()
+            if lowered_key in {"key", "name", "setting"}:
+                continue
+
+            value = row[1] if len(row) > 1 else ""
+            if lowered_key in prompt_settings and str(value).strip():
+                prompt_settings[lowered_key] = value
+
+        return prompt_settings
+
+    def _build_reference_lookup(self, items):
+        lookup = {}
+        for item in items:
+            canonical = item["name"]
+            lookup[self._normalize_value(canonical)] = canonical
+            for synonym in item.get("synonyms", []):
+                lookup[self._normalize_value(synonym)] = canonical
+        return lookup
+
+    def _resolve_reference(self, value, lookup):
+        normalized = self._normalize_value(value)
+        if not normalized:
+            return None
+
+        if normalized in lookup:
+            return lookup[normalized]
+
+        for key, canonical in lookup.items():
+            if key and (key in normalized or normalized in key):
+                return canonical
+        return None
+
+    def _parse_anthropic_response(self, response_text):
+        """Parse Anthropic text response and extract line items as JSON."""
+        json_match = re.search(r"\[\s*\{.*?\}\s*\]", response_text, re.DOTALL)
+        if not json_match:
+            error_msg = (
+                f"No JSON data found in Anthropic response. Raw response: {response_text}"
+            )
+            logger.error(error_msg)
+            return [], error_msg
+
+        try:
+            line_items = json.loads(json_match.group(0))
+            if not isinstance(line_items, list):
+                return [], "Anthropic response JSON is not a list"
+            return line_items, None
+        except json.JSONDecodeError:
+            error_msg = (
+                "Could not parse JSON from Anthropic response. "
+                f"Raw response: {response_text}"
+            )
+            logger.error(error_msg)
+            return [], error_msg
 
     def _get_model_candidates(self):
         """Return de-duplicated list of configured Anthropic model IDs."""
@@ -419,13 +780,9 @@ class InvoiceProcessor:
                 if isinstance(model, str) and model.strip():
                     candidates.append(model.strip())
 
-        # De-duplicate while preserving order.
         return list(dict.fromkeys(candidates))
 
     def _discover_latest_model_for_family(self, family):
-        """
-        Discover the latest model in a family (sonnet/haiku/opus) via Anthropic Models API.
-        """
         endpoint = self.config.get(
             "anthropic_models_endpoint", "https://api.anthropic.com/v1/models"
         )
@@ -479,98 +836,90 @@ class InvoiceProcessor:
             )
             return None
 
-    def _parse_anthropic_response(self, response_text):
-        """Parse Anthropic text response and extract line items as JSON."""
-        json_match = re.search(r"\[\s*\{.*?\}\s*\]", response_text, re.DOTALL)
-        if not json_match:
-            error_msg = (
-                f"No JSON data found in Anthropic response. Raw response: {response_text}"
-            )
-            logger.error(error_msg)
-            return [], error_msg
+    def _format_reference_lines(self, items):
+        lines = []
+        for item in items:
+            synonyms = ", ".join(item.get("synonyms", [])) or "none"
+            notes = item.get("notes") or "none"
+            lines.append(f"- {item['name']} | synonyms: {synonyms} | notes: {notes}")
+        return "\n".join(lines) if lines else "- none"
 
+    def analyze_with_anthropic(self, email_content, cost_centres, accounts, prompt_settings):
+        """Send email content and extracted text to Anthropic for bookkeeping extraction."""
         try:
-            line_items = json.loads(json_match.group(0))
-            return line_items, None
-        except json.JSONDecodeError:
-            error_msg = (
-                "Could not parse JSON from Anthropic response. "
-                f"Raw response: {response_text}"
-            )
-            logger.error(error_msg)
-            return [], error_msg
-
-    def analyze_with_anthropic(self, email_content):
-        """Send email content and attachments to Anthropic API for analysis."""
-        try:
-            # Process and extract text from attachments
             attachment_texts = []
             for attachment in email_content["attachments"]:
-                try:
-                    # Extract text from the attachment
-                    extracted_text = self.extract_text_from_attachment(
-                        attachment["path"], attachment["mime_type"]
-                    )
+                extracted_text = self.extract_text_from_attachment(
+                    attachment["path"], attachment["mime_type"]
+                )
+                attachment_texts.append(
+                    {
+                        "filename": attachment["filename"],
+                        "content": extracted_text,
+                        "source_type": attachment.get("source_type", "attachment"),
+                    }
+                )
 
-                    attachment_texts.append(
-                        {"filename": attachment["filename"], "content": extracted_text}
-                    )
+            system_prompt = prompt_settings.get("system_prompt", "")
+            base_prompt = prompt_settings.get("base_prompt", DEFAULT_BASE_PROMPT)
+            additional_prompt = prompt_settings.get("additional_prompt", "")
 
-                    logger.info(
-                        f"Successfully extracted text from {attachment['filename']}"
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"Error extracting text from {attachment['filename']}: {e}"
-                    )
-                    attachment_texts.append(
-                        {
-                            "filename": attachment["filename"],
-                            "content": f"[Error extracting content: {str(e)}]",
-                        }
-                    )
-
-            # Prepare the prompt for Anthropic with email content
-            additional_prompt = self.config["additional_prompt"]
             prompt = f"""
-I need you to analyze this email and any attachments related to rental property invoices or statements.
-Extract line items and categorize them appropriately for accounting purposes.
+{base_prompt}
 
 EMAIL SUBJECT: {email_content['subject']}
 EMAIL DATE: {email_content['date']}
+EMAIL FROM: {email_content['sender']}
 EMAIL BODY:
 {email_content['body']}
 
+KNOWN COST CENTRES:
+{self._format_reference_lines(cost_centres)}
+
+KNOWN ACCOUNTS:
+{self._format_reference_lines(accounts)}
+
+Rules:
+1. Use known cost centres/accounts where possible.
+2. Use notes/synonyms as matching guidance.
+3. If the email body explicitly specifies a cost centre or account, prefer that.
+4. If no cost centre fits, use "{self.unassigned_cost_centre}".
+5. If no account fits, invent a concise new account name.
+6. source_filename must be exactly one of the attachment filenames below, or "email.eml".
+
+ATTACHMENTS:
 """
 
-            # Add attachment content to the prompt
-            for attachment in attachment_texts:
-                prompt += f"\n\nATTACHMENT: {attachment['filename']}\n"
-                prompt += f"CONTENT:\n{attachment['content']}\n"
+            if attachment_texts:
+                for attachment in attachment_texts:
+                    prompt += (
+                        f"\nATTACHMENT: {attachment['filename']}"
+                        f"\nSOURCE TYPE: {attachment['source_type']}"
+                        f"\nCONTENT:\n{attachment['content']}\n"
+                    )
+            else:
+                prompt += "\n(no attachments)\n"
 
-            prompt += """
-For each line item you identify, please provide:
-1. Date (in YYYY-MM-DD format)
-2. Description (what the charge or payment is for)
-3. Amount (negative for expenses, positive for income)
-4. Category (e.g., Utilities, Repairs, Rent)
-5. Property (if a specific property address is mentioned)
+            prompt += f"""
 
-Format your response as JSON objects in the following structure:
+JSON schema:
 [
-  {
+  {{
     "date": "YYYY-MM-DD",
-    "description": "Description of item",
-    "amount": 123.45,
-    "category": "Category",
-    "property": "Property address or empty if not specified"
-  }
+    "description": "Line item description",
+    "amount": -123.45,
+    "currency": "AUD",
+    "cost_centre": "Cost centre name",
+    "account": "Account name",
+    "vendor": "Vendor name or empty",
+    "source_filename": "exact attachment filename or email.eml",
+    "notes": "Optional notes"
+  }}
 ]
+
+{additional_prompt}
 """
 
-            prompt += f"\n\n{additional_prompt}"
-
-            # Log prompt size for debugging
             logger.info(f"Prompt size: {len(prompt)} characters")
 
             model_candidates = self._get_model_candidates()
@@ -582,7 +931,6 @@ Format your response as JSON objects in the following structure:
                 return [], error_msg
 
             attempted_models = []
-
             for model in model_candidates:
                 attempted_models.append(model)
                 try:
@@ -591,7 +939,7 @@ Format your response as JSON objects in the following structure:
                         model=model,
                         max_tokens=self.config["max_tokens"],
                         temperature=self.config["temperature"],
-                        system=self.config["system_prompt"],
+                        system=system_prompt,
                         messages=[{"role": "user", "content": prompt}],
                     )
                     return self._parse_anthropic_response(response.content[0].text)
@@ -601,14 +949,12 @@ Format your response as JSON objects in the following structure:
                     )
                     continue
 
-            # Optional family auto-discovery, used after configured models fail.
             family = self.config.get("anthropic_model_family")
             if isinstance(family, str) and family.strip():
                 discovered_model = self._discover_latest_model_for_family(
                     family.strip().lower()
                 )
                 if discovered_model and discovered_model not in attempted_models:
-                    attempted_models.append(discovered_model)
                     try:
                         logger.info(
                             f"Retrying with auto-discovered Anthropic model: {discovered_model}"
@@ -617,7 +963,7 @@ Format your response as JSON objects in the following structure:
                             model=discovered_model,
                             max_tokens=self.config["max_tokens"],
                             temperature=self.config["temperature"],
-                            system=self.config["system_prompt"],
+                            system=system_prompt,
                             messages=[{"role": "user", "content": prompt}],
                         )
                         return self._parse_anthropic_response(response.content[0].text)
@@ -641,48 +987,254 @@ Format your response as JSON objects in the following structure:
             logger.error(error_msg)
             return [], error_msg
 
-    def add_to_spreadsheet(self, line_items):
-        """Add the analyzed line items to the Google Sheet."""
+    def _parse_date(self, date_value):
+        date_value = str(date_value or "").strip()
+        if not date_value:
+            return None
+        try:
+            return datetime.datetime.strptime(date_value, "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+
+    def _fallback_email_date(self, email_content):
+        try:
+            parsed = parsedate_to_datetime(email_content.get("date", ""))
+            if parsed:
+                return parsed.strftime("%Y-%m-%d")
+        except Exception:
+            pass
+        return datetime.datetime.utcnow().strftime("%Y-%m-%d")
+
+    def normalize_line_items(self, line_items, cost_centres, accounts):
+        """Validate and normalize line items to final schema fields."""
+        normalized_items = []
+        errors = []
+
+        cost_centre_lookup = self._build_reference_lookup(cost_centres)
+        account_lookup = self._build_reference_lookup(accounts)
+        known_account_canonical = {item["name"] for item in accounts}
+        new_accounts = []
+
+        for item in line_items:
+            try:
+                formatted_date = self._parse_date(item.get("date"))
+                if not formatted_date:
+                    formatted_date = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+
+                amount = float(item.get("amount", 0))
+                description = str(item.get("description", "")).strip()
+                if not description:
+                    raise ValueError("Missing description")
+
+                currency = str(item.get("currency", self.default_currency)).strip() or self.default_currency
+                vendor = str(item.get("vendor", "")).strip()
+                notes = str(item.get("notes", "")).strip()
+                source_filename = str(item.get("source_filename", "email.eml")).strip() or "email.eml"
+
+                raw_cost_centre = str(item.get("cost_centre", "")).strip()
+                resolved_cost_centre = self._resolve_reference(raw_cost_centre, cost_centre_lookup)
+                if not resolved_cost_centre:
+                    resolved_cost_centre = self.unassigned_cost_centre
+
+                raw_account = str(item.get("account", "")).strip()
+                resolved_account = self._resolve_reference(raw_account, account_lookup)
+
+                if not resolved_account:
+                    candidate_account = raw_account or "Uncategorized"
+                    resolved_account = candidate_account.strip()
+                    if (
+                        resolved_account
+                        and resolved_account not in known_account_canonical
+                        and resolved_account not in new_accounts
+                    ):
+                        new_accounts.append(resolved_account)
+
+                normalized_items.append(
+                    {
+                        "transaction_date": formatted_date,
+                        "description": description,
+                        "amount": amount,
+                        "currency": currency,
+                        "cost_centre": resolved_cost_centre,
+                        "account": resolved_account,
+                        "vendor": vendor,
+                        "source_filename": source_filename,
+                        "notes": notes,
+                    }
+                )
+            except Exception as e:
+                errors.append(f"Error normalizing item {item}: {e}")
+
+        return normalized_items, errors, new_accounts
+
+    def _upload_drive_file(self, local_path, filename, mime_type, parent_id):
+        metadata = {"name": filename, "parents": [parent_id]}
+        media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
+        created = (
+            self.drive_service.files()
+            .create(body=metadata, media_body=media, fields="id, webViewLink")
+            .execute()
+        )
+        return created
+
+    def _create_drive_folder(self, folder_name, parent_id):
+        metadata = {
+            "name": folder_name,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [parent_id],
+        }
+        created = (
+            self.drive_service.files()
+            .create(body=metadata, fields="id, webViewLink")
+            .execute()
+        )
+        return created
+
+    def persist_email_to_drive(self, email_content):
+        """Create an email folder and upload email.eml + source files to Drive."""
+        try:
+            try:
+                parsed_dt = parsedate_to_datetime(email_content.get("date", ""))
+                date_prefix = parsed_dt.strftime("%Y-%m-%d") if parsed_dt else datetime.datetime.utcnow().strftime("%Y-%m-%d")
+            except Exception:
+                date_prefix = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+
+            subject_slug = self._slugify(email_content.get("subject", ""))
+            uid = self._slugify(str(email_content.get("id", "")), max_len=32)
+            folder_name = f"{date_prefix}__{subject_slug}__{uid}"
+
+            created_folder = self._create_drive_folder(folder_name, self.drive_root_folder_id)
+            folder_id = created_folder["id"]
+            folder_link = created_folder.get(
+                "webViewLink", f"https://drive.google.com/drive/folders/{folder_id}"
+            )
+
+            source_links = {}
+
+            # Upload raw email as email.eml
+            raw_temp = tempfile.NamedTemporaryFile(delete=False, suffix=".eml")
+            raw_temp.write(email_content["raw_email_bytes"])
+            raw_temp.close()
+            try:
+                raw_file = self._upload_drive_file(
+                    raw_temp.name,
+                    "email.eml",
+                    "message/rfc822",
+                    folder_id,
+                )
+                source_links[self._normalize_value("email.eml")] = raw_file.get(
+                    "webViewLink", f"https://drive.google.com/file/d/{raw_file['id']}/view"
+                )
+            finally:
+                os.unlink(raw_temp.name)
+
+            for attachment in email_content.get("attachments", []):
+                original_filename = attachment["filename"]
+                prefix = (
+                    "download_"
+                    if attachment.get("source_type") == "download"
+                    else "attachment_"
+                )
+                upload_filename = self._safe_filename(f"{prefix}{original_filename}")
+                mime_type = attachment.get("mime_type") or "application/octet-stream"
+
+                uploaded = self._upload_drive_file(
+                    attachment["path"], upload_filename, mime_type, folder_id
+                )
+                link = uploaded.get(
+                    "webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"
+                )
+                source_links[self._normalize_value(original_filename)] = link
+
+            return {
+                "folder_id": folder_id,
+                "folder_link": folder_link,
+                "source_links": source_links,
+            }
+        except Exception as e:
+            raise RuntimeError(f"Drive persistence failed: {e}") from e
+
+    def add_new_accounts(self, new_accounts, existing_accounts):
+        """Append newly discovered accounts to Accounts sheet."""
+        added = []
+        errors = []
+
+        existing_names = {item["name"] for item in existing_accounts}
+        rows_to_add = []
+
+        for account in new_accounts:
+            account = str(account).strip()
+            if not account or account in existing_names:
+                continue
+            rows_to_add.append([account, "", "Auto-created during email processing"])
+            existing_names.add(account)
+            added.append(account)
+
+        if not rows_to_add:
+            return added, errors
+
+        try:
+            self.accounts_worksheet.append_rows(rows_to_add, value_input_option="USER_ENTERED")
+            self.apply_worksheet_formatting(self.accounts_worksheet)
+        except Exception as e:
+            errors.append(f"Error adding new accounts: {e}")
+
+        return added, errors
+
+    def add_transactions_to_spreadsheet(self, items, source_folder_link, source_links):
+        """Append normalized transactions to Transactions sheet."""
         added_rows = []
         errors = []
 
+        rows = []
+        for item in items:
+            try:
+                source_key = self._normalize_value(item.get("source_filename", "email.eml"))
+                source_file_link = source_links.get(
+                    source_key, source_links.get(self._normalize_value("email.eml"), "")
+                )
+
+                row = [
+                    item["transaction_date"],
+                    item["description"],
+                    float(item["amount"]),
+                    item["currency"],
+                    item["cost_centre"],
+                    item["account"],
+                    item.get("vendor", ""),
+                    source_folder_link or "",
+                    source_file_link,
+                    item.get("notes", ""),
+                ]
+                rows.append(row)
+                added_rows.append(row)
+            except Exception as e:
+                errors.append(f"Error preparing row {item}: {e}")
+
+        if not rows:
+            return [], errors
+
         try:
-            for item in line_items:
-                # Validate and format the data
-                try:
-                    # Convert string date to datetime object for validation
-                    date_obj = datetime.datetime.strptime(item["date"], "%Y-%m-%d")
-                    formatted_date = date_obj.strftime("%Y-%m-%d")
-
-                    # Ensure amount is a float
-                    amount = float(item["amount"])
-
-                    # Prepare row data
-                    row_data = [
-                        formatted_date,
-                        item["description"],
-                        amount,
-                        item["category"],
-                        item.get("property", ""),
-                    ]
-
-                    # Add to spreadsheet
-                    self.worksheet.append_row(row_data)
-                    added_rows.append(row_data)
-
-                except (ValueError, KeyError) as e:
-                    errors.append(f"Error adding item {item}: {str(e)}")
-                    logger.error(f"Error adding item to spreadsheet: {e}")
-
+            self.transactions_worksheet.append_rows(rows, value_input_option="USER_ENTERED")
+            self.apply_worksheet_formatting(self.transactions_worksheet)
             return added_rows, errors
         except Exception as e:
-            logger.error(f"Error updating spreadsheet: {e}")
-            return added_rows, [f"General error updating spreadsheet: {str(e)}"]
+            errors.append(f"Error updating transactions sheet: {e}")
+            return [], errors
 
-    def send_summary_email(self, email_data, added_rows, errors, llm_error=None):
-        """Send a summary email with the results."""
+    def send_summary_email(
+        self,
+        email_data,
+        added_rows,
+        errors,
+        llm_error=None,
+        drive_folder_link=None,
+        added_accounts=None,
+    ):
+        """Send a detailed success/failure summary email."""
+        added_accounts = added_accounts or []
+
         try:
-            # Set up SMTP connection
             server = smtplib.SMTP(
                 self.config["gmail_smtp_server"], self.config["gmail_smtp_port"]
             )
@@ -697,68 +1249,68 @@ Format your response as JSON objects in the following structure:
             else:
                 msg["Subject"] = email_data["subject"]
             msg["In-Reply-To"] = email_data["id"]
+
             if "references" in email_data:
                 msg["References"] = f"{email_data['references']} {email_data['id']}"
             else:
                 msg["References"] = email_data["id"]
 
-            email_body = f"""
-            <html>
-            <body>
-            """
+            email_body = "<html><body>"
+
+            if drive_folder_link:
+                email_body += (
+                    f"<p>📁 Drive folder: <a href='{drive_folder_link}'>{drive_folder_link}</a></p>"
+                )
 
             if added_rows:
-                email_body += f"""
-                <h3>👍 Added to the <a href="https://docs.google.com/spreadsheets/d/{self.config["spreadsheet_id"]}">Google Sheet<a> ('{self.config["worksheet_name"]}' worksheet)</h3>
-                """
+                email_body += (
+                    f"<h3>✅ Added {len(added_rows)} transaction(s) to "
+                    f"<a href='https://docs.google.com/spreadsheets/d/{self.config['spreadsheet_id']}'>Google Sheet</a> "
+                    f"(worksheet: {self.transactions_worksheet_name})</h3>"
+                )
                 email_body += "<table border='1' cellpadding='5'>"
-                email_body += "<tr><th>Date</th><th>Description</th><th>Amount</th>\
-                    <th>Category</th><th>Property</th></tr>"
+                email_body += (
+                    "<tr><th>Transaction Date</th><th>Description</th><th>Amount</th>"
+                    "<th>Currency</th><th>Cost Centre</th><th>Account</th>"
+                    "<th>Vendor</th><th>Source Folder</th><th>Source File</th><th>Notes</th></tr>"
+                )
 
                 for row in added_rows:
-                    email_body += f"<tr><td>{row[0]}</td><td>{row[1]}</td>\
-                        <td>{row[2]}</td><td>{row[3]}</td><td>{row[4]}</td></tr>"
+                    email_body += (
+                        f"<tr><td>{row[0]}</td><td>{row[1]}</td><td>{row[2]}</td>"
+                        f"<td>{row[3]}</td><td>{row[4]}</td><td>{row[5]}</td>"
+                        f"<td>{row[6]}</td><td><a href='{row[7]}'>Folder</a></td>"
+                        f"<td><a href='{row[8]}'>File</a></td><td>{row[9]}</td></tr>"
+                    )
 
                 email_body += "</table>"
             else:
-                email_body += "<p>🤔 No items were processed.</p>"
-                
-                # Add LLM error message if there was one
-                if llm_error:
-                    email_body += "<h3>📝 Response from LLM:</h3>"
-                    email_body += f"<pre style='background-color: #f5f5f5; padding: 10px; border-radius: 5px; white-space: pre-wrap;'>{llm_error}</pre>"
+                email_body += "<p>🤔 No transactions were added.</p>"
+
+            if added_accounts:
+                email_body += "<h3>🆕 New accounts created</h3><ul>"
+                for account in added_accounts:
+                    email_body += f"<li>{account}</li>"
+                email_body += "</ul>"
+
+            if llm_error:
+                email_body += "<h3>📝 LLM message</h3>"
+                email_body += (
+                    "<pre style='background-color: #f5f5f5; padding: 10px; "
+                    "border-radius: 5px; white-space: pre-wrap;'>"
+                    f"{llm_error}</pre>"
+                )
 
             if errors:
-                email_body += "<h2>🚨 Errors:</h2><ul>"
+                email_body += "<h3>🚨 Errors</h3><ul>"
                 for error in errors:
                     email_body += f"<li>{error}</li>"
                 email_body += "</ul>"
 
-            email_body += """
-            </body>
-            </html>
-            """
+            email_body += "</body></html>"
 
             msg.attach(MIMEText(email_body, "html"))
 
-            # Attach downloaded PDFs to the email
-            downloaded_pdfs = email_data.get("downloaded_pdfs", [])
-            if downloaded_pdfs:
-                logger.info(f"Attaching {len(downloaded_pdfs)} downloaded PDFs to reply email")
-                for pdf in downloaded_pdfs:
-                    try:
-                        with open(pdf["path"], "rb") as f:
-                            pdf_attachment = MIMEApplication(f.read(), _subtype="pdf")
-                            pdf_attachment.add_header(
-                                "Content-Disposition", 
-                                f"attachment; filename={pdf['filename']}"
-                            )
-                            msg.attach(pdf_attachment)
-                            logger.info(f"Attached PDF: {pdf['filename']}")
-                    except Exception as e:
-                        logger.error(f"Error attaching PDF {pdf['filename']}: {e}")
-
-            # Send the message
             server.sendmail(
                 self.config["gmail_email"],
                 self.config["forwarding_email"],
@@ -774,7 +1326,6 @@ Format your response as JSON objects in the following structure:
     def process_pending_emails(self):
         """Process any pending unread emails."""
         message_ids = self.get_unread_emails()
-
         if not message_ids:
             return
 
@@ -792,13 +1343,12 @@ Format your response as JSON objects in the following structure:
     def listen_for_emails(self):
         """
         Listen for new emails using IMAP IDLE with imaplib2.
-        This method will run indefinitely, processing emails as they arrive.
+        This method runs indefinitely, processing emails as they arrive.
         """
         reconnect_attempts = 0
 
         while reconnect_attempts < self.config["max_reconnect_attempts"]:
             try:
-                # Connect to Gmail
                 logger.info("Connecting to Gmail IMAP server...")
                 self.mail = self.connect_to_gmail()
 
@@ -808,30 +1358,20 @@ Format your response as JSON objects in the following structure:
                     time.sleep(self.config["reconnect_delay"])
                     continue
 
-                # Reset reconnect counter on successful connection
                 reconnect_attempts = 0
-
-                # Select the inbox
                 self.mail.select("inbox")
 
-                # Process any existing unread emails first
                 self.process_pending_emails()
-
                 logger.info("Starting IMAP IDLE mode, waiting for new emails...")
 
-                # Reset the event flag
                 self.idle_event.clear()
 
                 while not self.idle_event.is_set():
-                    # Start IDLE mode with callback
                     self.mail.idle(
                         callback=self.idle_callback, timeout=self.config["idle_timeout"]
                     )
-
-                    # Process new emails if the callback was triggered
                     self.process_pending_emails()
 
-                    # Keep connection alive with NOOP
                     status, data = self.mail.noop()
                     if status != "OK":
                         logger.warning("NOOP failed, reconnecting...")
@@ -854,8 +1394,8 @@ Format your response as JSON objects in the following structure:
             try:
                 self.mail.close()
                 self.mail.logout()
-            except:
-                pass  # Ignore errors during cleanup
+            except Exception:
+                pass
             self.mail = None
 
 
