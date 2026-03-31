@@ -15,10 +15,10 @@ from email.mime.text import MIMEText
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
-import anthropic
 import docx
 import gspread
 import imaplib2
+from openai import OpenAI
 import PyPDF2
 import requests
 import yaml
@@ -70,10 +70,19 @@ class InvoiceProcessor:
             "unassigned_cost_centre", "Unassigned"
         )
         self.default_currency = self.config.get("default_currency", "AUD")
+        self.openai_api_key = self.config.get("openai_api_key") or os.environ.get(
+            "OPENAI_API_KEY"
+        )
+        self.openai_model = self.config.get("openai_model", "gpt-4.1-mini")
+        self.openai_reasoning_effort = self.config.get("openai_reasoning_effort")
 
         self.drive_root_folder_id = self.config.get("drive_root_folder_id")
         if not self.drive_root_folder_id:
             raise ValueError("Missing required config key: drive_root_folder_id")
+        if not self.openai_api_key:
+            raise ValueError(
+                "Missing OpenAI API key. Set openai_api_key in config.yaml or OPENAI_API_KEY in the environment."
+            )
 
         # Set up Google Sheets + Drive access via service account
         scopes = [
@@ -114,10 +123,8 @@ class InvoiceProcessor:
             "sheets", "v4", credentials=self.credentials, cache_discovery=False
         )
 
-        # Set up Anthropic client
-        self.anthropic_client = anthropic.Anthropic(
-            api_key=self.config["anthropic_api_key"]
-        )
+        # Set up OpenAI client
+        self.openai_client = OpenAI(api_key=self.openai_api_key)
 
         # IMAP connection
         self.mail = None
@@ -150,6 +157,7 @@ class InvoiceProcessor:
             self.drive_service.files().get(
                 fileId=self.drive_root_folder_id,
                 fields="id, name, mimeType",
+                supportsAllDrives=True,
             ).execute()
         except HttpError as e:
             status_code = getattr(e.resp, "status", None)
@@ -262,7 +270,7 @@ class InvoiceProcessor:
             )
             prompt_settings = self.load_prompt_settings()
 
-            line_items, llm_error = self.analyze_with_anthropic(
+            line_items, llm_error = self.analyze_with_openai(
                 email_content, cost_centres, accounts, prompt_settings
             )
             if llm_error and not line_items:
@@ -740,12 +748,12 @@ class InvoiceProcessor:
                 return canonical
         return None
 
-    def _parse_anthropic_response(self, response_text):
-        """Parse Anthropic text response and extract line items as JSON."""
+    def _parse_llm_response(self, response_text):
+        """Parse model text response and extract line items as JSON."""
         json_match = re.search(r"\[\s*\{.*?\}\s*\]", response_text, re.DOTALL)
         if not json_match:
             error_msg = (
-                f"No JSON data found in Anthropic response. Raw response: {response_text}"
+                f"No JSON data found in model response. Raw response: {response_text}"
             )
             logger.error(error_msg)
             return [], error_msg
@@ -753,88 +761,15 @@ class InvoiceProcessor:
         try:
             line_items = json.loads(json_match.group(0))
             if not isinstance(line_items, list):
-                return [], "Anthropic response JSON is not a list"
+                return [], "Model response JSON is not a list"
             return line_items, None
         except json.JSONDecodeError:
             error_msg = (
-                "Could not parse JSON from Anthropic response. "
+                "Could not parse JSON from model response. "
                 f"Raw response: {response_text}"
             )
             logger.error(error_msg)
             return [], error_msg
-
-    def _get_model_candidates(self):
-        """Return de-duplicated list of configured Anthropic model IDs."""
-        candidates = []
-
-        primary_model = self.config.get("anthropic_model", "")
-        if isinstance(primary_model, str) and primary_model.strip():
-            candidates.append(primary_model.strip())
-
-        fallback_models = self.config.get("anthropic_model_fallbacks", [])
-        if isinstance(fallback_models, str):
-            fallback_models = [fallback_models]
-
-        if isinstance(fallback_models, list):
-            for model in fallback_models:
-                if isinstance(model, str) and model.strip():
-                    candidates.append(model.strip())
-
-        return list(dict.fromkeys(candidates))
-
-    def _discover_latest_model_for_family(self, family):
-        endpoint = self.config.get(
-            "anthropic_models_endpoint", "https://api.anthropic.com/v1/models"
-        )
-        api_version = self.config.get("anthropic_api_version", "2023-06-01")
-
-        headers = {
-            "x-api-key": self.config["anthropic_api_key"],
-            "anthropic-version": api_version,
-        }
-
-        try:
-            response = requests.get(endpoint, headers=headers, timeout=30)
-            response.raise_for_status()
-            payload = response.json()
-            models = payload.get("data", [])
-
-            family_token = f"-{family.lower()}-"
-            matching = []
-            for model in models:
-                model_id = model.get("id")
-                if isinstance(model_id, str) and family_token in model_id.lower():
-                    matching.append(model)
-
-            if not matching:
-                logger.warning(
-                    f"No Anthropic models found for family '{family}' via {endpoint}"
-                )
-                return None
-
-            def sort_key(model):
-                model_id = model.get("id", "")
-                created_at = model.get("created_at")
-                created_ts = -1.0
-                if isinstance(created_at, str):
-                    try:
-                        created_ts = datetime.datetime.fromisoformat(
-                            created_at.replace("Z", "+00:00")
-                        ).timestamp()
-                    except ValueError:
-                        pass
-                return (created_ts, model_id)
-
-            latest_model = sorted(matching, key=sort_key, reverse=True)[0].get("id")
-            logger.info(
-                f"Auto-discovered latest '{family}' model from Anthropic: {latest_model}"
-            )
-            return latest_model
-        except Exception as e:
-            logger.warning(
-                f"Could not auto-discover Anthropic model for family '{family}': {e}"
-            )
-            return None
 
     def _format_reference_lines(self, items):
         lines = []
@@ -844,8 +779,8 @@ class InvoiceProcessor:
             lines.append(f"- {item['name']} | synonyms: {synonyms} | notes: {notes}")
         return "\n".join(lines) if lines else "- none"
 
-    def analyze_with_anthropic(self, email_content, cost_centres, accounts, prompt_settings):
-        """Send email content and extracted text to Anthropic for bookkeeping extraction."""
+    def analyze_with_openai(self, email_content, cost_centres, accounts, prompt_settings):
+        """Send email content and extracted text to OpenAI for bookkeeping extraction."""
         try:
             attachment_texts = []
             for attachment in email_content["attachments"]:
@@ -921,69 +856,50 @@ JSON schema:
 """
 
             logger.info(f"Prompt size: {len(prompt)} characters")
+            request = {
+                "model": self.openai_model,
+                "instructions": system_prompt,
+                "input": prompt,
+                "max_output_tokens": self.config["max_tokens"],
+            }
 
-            model_candidates = self._get_model_candidates()
-            if not model_candidates:
-                error_msg = (
-                    "No Anthropic model configured. Set anthropic_model in config.yaml."
+            temperature = self.config.get("temperature")
+            if temperature is not None:
+                request["temperature"] = temperature
+
+            if self.openai_reasoning_effort:
+                request["reasoning"] = {"effort": self.openai_reasoning_effort}
+
+            logger.info(f"Calling OpenAI with model: {self.openai_model}")
+            try:
+                response = self.openai_client.responses.create(**request)
+            except Exception as e:
+                message = str(e)
+                unsupported_reasoning = (
+                    self.openai_reasoning_effort
+                    and "reasoning.effort" in message
+                    and "unsupported_parameter" in message
                 )
+                if not unsupported_reasoning:
+                    raise
+
+                logger.warning(
+                    "Model %s does not support reasoning.effort; retrying without it.",
+                    self.openai_model,
+                )
+                request.pop("reasoning", None)
+                response = self.openai_client.responses.create(**request)
+            response_text = getattr(response, "output_text", "") or ""
+
+            if not response_text:
+                error_msg = "OpenAI response did not include any text output."
                 logger.error(error_msg)
                 return [], error_msg
 
-            attempted_models = []
-            for model in model_candidates:
-                attempted_models.append(model)
-                try:
-                    logger.info(f"Calling Anthropic with model: {model}")
-                    response = self.anthropic_client.messages.create(
-                        model=model,
-                        max_tokens=self.config["max_tokens"],
-                        temperature=self.config["temperature"],
-                        system=system_prompt,
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    return self._parse_anthropic_response(response.content[0].text)
-                except anthropic.NotFoundError as e:
-                    logger.warning(
-                        f"Configured Anthropic model not found ({model}). Trying next candidate. Error: {e}"
-                    )
-                    continue
-
-            family = self.config.get("anthropic_model_family")
-            if isinstance(family, str) and family.strip():
-                discovered_model = self._discover_latest_model_for_family(
-                    family.strip().lower()
-                )
-                if discovered_model and discovered_model not in attempted_models:
-                    try:
-                        logger.info(
-                            f"Retrying with auto-discovered Anthropic model: {discovered_model}"
-                        )
-                        response = self.anthropic_client.messages.create(
-                            model=discovered_model,
-                            max_tokens=self.config["max_tokens"],
-                            temperature=self.config["temperature"],
-                            system=system_prompt,
-                            messages=[{"role": "user", "content": prompt}],
-                        )
-                        return self._parse_anthropic_response(response.content[0].text)
-                    except Exception as e:
-                        error_msg = (
-                            "Error analyzing with Anthropic after auto-discovery "
-                            f"({discovered_model}): {e}"
-                        )
-                        logger.error(error_msg)
-                        return [], error_msg
-
-            error_msg = (
-                "Error analyzing with Anthropic: no configured model was available. "
-                f"Tried: {', '.join(attempted_models)}"
-            )
-            logger.error(error_msg)
-            return [], error_msg
+            return self._parse_llm_response(response_text)
 
         except Exception as e:
-            error_msg = f"Error analyzing with Anthropic: {e}"
+            error_msg = f"Error analyzing with OpenAI: {e}"
             logger.error(error_msg)
             return [], error_msg
 
@@ -1072,7 +988,12 @@ JSON schema:
         media = MediaFileUpload(local_path, mimetype=mime_type, resumable=False)
         created = (
             self.drive_service.files()
-            .create(body=metadata, media_body=media, fields="id, webViewLink")
+            .create(
+                body=metadata,
+                media_body=media,
+                fields="id, webViewLink",
+                supportsAllDrives=True,
+            )
             .execute()
         )
         return created
@@ -1085,7 +1006,11 @@ JSON schema:
         }
         created = (
             self.drive_service.files()
-            .create(body=metadata, fields="id, webViewLink")
+            .create(
+                body=metadata,
+                fields="id, webViewLink",
+                supportsAllDrives=True,
+            )
             .execute()
         )
         return created

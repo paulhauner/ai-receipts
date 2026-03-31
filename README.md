@@ -6,7 +6,7 @@ and writes structured rows into Google Sheets.
 
 - Reads emails from an IMAP endpoint (presently Google)
 - Processes attachments and email content
-- Sends these to the Anthropic API for extraction/classification
+- Sends these to the OpenAI API for extraction/classification
 - Stores `email.eml` + document files in Google Drive
 - Adds extracted line items to a Google Sheet (`Transactions` tab)
 - Replies to the emails with exact inserted rows and any errors/new accounts
@@ -47,10 +47,10 @@ run this app:
 - **A Google Cloud Service Account**: this provides programmatic access to Google Sheets and Google Drive
     - It needs access to both the Google Sheet and the Google Drive folder you want the app to write into
     - See below for setup details.
-- **An Anthropic API Key**: This provides access to the Anthropic/Claude API.
+- **An OpenAI API Key**: This provides access to the OpenAI API.
     - Using this API will cost credits. Setting up this entire app and
       processing 14 invoices has cost me US$0.17 so far.
-    - Use the Anthropic Console to generate an API key.
+    - Use the OpenAI Console to generate an API key.
 
 ### Setting Up a Google Service Account
 
@@ -135,13 +135,15 @@ project/
 1. Place your `config.yaml` and `service-account.json` files in the `config/` directory.
 2. Use `config.example.yaml` as the basis for `config.yaml`.
 
-### Anthropic Model Configuration
+### OpenAI Model Configuration
 
-To avoid breakage from retired dated model snapshots:
+`config.yaml` should define:
 
-- Set `anthropic_model` to a rolling alias (for example `claude-sonnet-4-5`).
-- Optionally set `anthropic_model_fallbacks` to one or more backup model IDs.
-- Optionally set `anthropic_model_family` (`sonnet`, `haiku`, or `opus`) to auto-discover a replacement if all configured models are unavailable.
+- `openai_api_key` or `OPENAI_API_KEY`
+- `openai_model`
+- optionally `openai_reasoning_effort` for reasoning-capable models only
+- `max_tokens`
+- `temperature`
 
 ### Drive + Worksheet Configuration
 

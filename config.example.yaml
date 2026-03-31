@@ -10,7 +10,7 @@ unassigned_cost_centre: "Unassigned"
 default_currency: "AUD"
 
 # API keys
-anthropic_api_key: "sk-ant..."  # Obtained from the Anthropic console.
+openai_api_key: "sk-..."  # Obtained from the OpenAI console.
 
 # Gmail configuration
 gmail_email: "receipts@example.com"
@@ -25,12 +25,11 @@ idle_timeout: 1740
 max_reconnect_attempts: 5
 reconnect_delay: 10
 
-# Anthropic API settings
-anthropic_model: "claude-sonnet-4-5"
-anthropic_model_fallbacks:
-  - "claude-sonnet-4-0"
-anthropic_model_family: "sonnet"
-anthropic_api_version: "2023-06-01"
+# OpenAI API settings
+openai_model: "gpt-4.1-mini"
+# Optional; mainly useful for reasoning-capable models such as gpt-5.
+# Example values: low, medium, high
+openai_reasoning_effort: ""
 max_tokens: 38400
 temperature: 0
 base_prompt: |

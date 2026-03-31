@@ -1,8 +1,8 @@
-anthropic
 gspread
 google-auth
 google-api-python-client
 imaplib2
+openai
 PyPDF2
 python-docx
 pyyaml
